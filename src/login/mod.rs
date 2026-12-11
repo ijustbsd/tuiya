@@ -1,3 +1,5 @@
+mod device;
+
 use std::io::{IsTerminal, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -9,38 +11,24 @@ use crossterm::terminal;
 use crate::api::Client;
 use crate::config::Config;
 
-const AUTHORIZE_URL: &str = "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d";
+const OAUTH_CLIENT_ID: &str = "23cabbbdc6cd418abb4b39c32c41195d";
+const OAUTH_CLIENT_SECRET: &str = "53bc75238f0c4d08a118e51fe9203300";
 const MAX_INPUT: usize = 16 * 1024;
 
-pub async fn run(config: &mut Config) -> Result<Client> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Method {
+    Auto,
+    Link,
+}
+
+pub async fn run(config: &mut Config, method: Method) -> Result<Client> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("Login needs an interactive terminal. Run tuiya login, or set TUIYA_TOKEN.");
     }
-    println!("Sign in to Yandex in your browser and allow access to Yandex Music.");
-    println!("{AUTHORIZE_URL}\n");
-    if !open_browser() {
-        println!("Open the link above in your browser.");
-    }
-    println!("After the redirect, copy the full address from the browser's address bar.");
-    println!("Paste it here and press Enter. Input is hidden; Ctrl-C cancels.\n");
-    let token = loop {
-        print!("Redirect URL (or token): ");
-        std::io::stdout().flush()?;
-        let input = read_hidden();
-        println!();
-        match parse_token(&input?) {
-            Ok(token) => break token,
-            Err(error) => println!("{error}\nTry pasting the full address after signing in.\n"),
-        }
-    };
-    println!("Checking access to Yandex Music…");
-    let client = tokio::time::timeout(
-        Duration::from_secs(30),
-        Client::new(&token, config.api_quality(), config.codecs()),
-    )
-    .await
-    .context("Login check timed out; the token has not been saved")?
-    .context("Login failed; the token has not been saved")?;
+    let (token, client) = sign_in(method, device_token(), manual_token, |token| {
+        check_token(config, token)
+    })
+    .await?;
     let path = Config::save_token(&token)?;
     config.token = token;
     println!(
@@ -54,13 +42,76 @@ pub async fn run(config: &mut Config) -> Result<Client> {
     Ok(client)
 }
 
-fn open_browser() -> bool {
+async fn sign_in<T>(
+    method: Method,
+    device: impl Future<Output = Result<String, device::DeviceError>>,
+    link: impl FnOnce() -> Result<String>,
+    check: impl AsyncFnOnce(String) -> Result<T>,
+) -> Result<T> {
+    let token = match method {
+        Method::Link => link()?,
+        Method::Auto => match device.await {
+            Ok(token) => token,
+            Err(device::DeviceError::UnsupportedGrant) => {
+                eprintln!(
+                    "Yandex does not support device sign-in for this client. Switching to link sign-in."
+                );
+                link()?
+            }
+            Err(device::DeviceError::Stop(error)) => return Err(error),
+        },
+    };
+    check(token).await
+}
+
+async fn device_token() -> Result<String, device::DeviceError> {
+    let credentials = device::Credentials::new(OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET)?;
+    device::sign_in(&credentials).await
+}
+
+async fn check_token(config: &Config, token: String) -> Result<(String, Client)> {
+    println!("Checking access to Yandex Music…");
+    let client = tokio::time::timeout(
+        Duration::from_secs(30),
+        Client::new(&token, config.api_quality(), config.codecs()),
+    )
+    .await
+    .context("Login check timed out; the token has not been saved")?
+    .context("Login failed; the token has not been saved")?;
+    Ok((token, client))
+}
+
+fn manual_token() -> Result<String> {
+    println!("Sign in to Yandex in your browser and allow access to Yandex Music.");
+    let url = format!(
+        "https://oauth.yandex.ru/authorize?response_type=token&client_id={OAUTH_CLIENT_ID}"
+    );
+    println!("{url}\n");
+    if !open_browser(&url) {
+        println!("Open the link above in your browser.");
+    }
+    println!("After the redirect, copy the full address from the browser's address bar.");
+    println!("Paste it here and press Enter. Input is hidden; Ctrl-C cancels.\n");
+    loop {
+        print!("Redirect URL (or token): ");
+        std::io::stdout().flush()?;
+        let input = read_hidden();
+        println!();
+        match parse_token(&input?) {
+            Ok(token) => return Ok(token),
+            Err(error) => println!("{error}\nTry pasting the full address after signing in.\n"),
+        }
+    }
+}
+
+fn open_browser(url: &str) -> bool {
     #[cfg(target_os = "macos")]
     let program = "open";
     #[cfg(not(target_os = "macos"))]
     let program = "xdg-open";
     let Ok(mut browser) = Command::new(program)
-        .arg(AUTHORIZE_URL)
+        .arg(url)
+        .env_remove("TUIYA_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -179,6 +230,59 @@ fn token_from_fragment(fragment: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn denied_device_login_stops_without_prompting_or_checking() {
+        let result = sign_in(
+            Method::Auto,
+            async { Err(device::DeviceError::Stop(anyhow::anyhow!("declined"))) },
+            || panic!("unexpected link sign-in"),
+            async |_| -> Result<()> { panic!("unexpected token check") },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "declined");
+    }
+
+    #[tokio::test]
+    async fn unsupported_device_grant_falls_back_and_checks_the_link_token() {
+        let token = sign_in(
+            Method::Auto,
+            async { Err(device::DeviceError::UnsupportedGrant) },
+            || Ok("link-token".into()),
+            async |token| Ok(token),
+        )
+        .await
+        .unwrap();
+        assert_eq!(token, "link-token");
+    }
+
+    #[tokio::test]
+    async fn failed_device_token_check_does_not_start_link_sign_in() {
+        let result = sign_in(
+            Method::Auto,
+            async { Ok("device-token".into()) },
+            || panic!("unexpected link sign-in"),
+            async |token| -> Result<()> {
+                assert_eq!(token, "device-token");
+                bail!("account check timed out")
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "account check timed out");
+    }
+
+    #[tokio::test]
+    async fn explicit_link_skips_device_login() {
+        let token = sign_in(
+            Method::Link,
+            async { panic!("unexpected device sign-in") },
+            || Ok("link-token".into()),
+            async |token| Ok(token),
+        )
+        .await
+        .unwrap();
+        assert_eq!(token, "link-token");
+    }
 
     #[test]
     fn extracts_tokens_from_redirects_fragments_and_direct_input() {

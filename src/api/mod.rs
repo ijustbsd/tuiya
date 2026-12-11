@@ -1,4 +1,7 @@
 pub mod models;
+pub mod wave;
+
+use wave::SessionFeedbacks;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -70,19 +73,12 @@ async fn send_retrying(request: reqwest::RequestBuilder, what: &str) -> Result<r
     Err(last.unwrap_or_else(|| anyhow!("{what}: gave up")))
 }
 
-/// Events the wave expects from a player so it can tune what it serves.
-#[derive(Debug, Clone)]
-pub enum Feedback {
-    RadioStarted,
-    TrackStarted { track_id: String },
-    TrackFinished { track_id: String, played_secs: f64 },
-    Skip { track_id: String, played_secs: f64 },
-}
-
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
     token: String,
+    api_base: String,
+    rotor_base: String,
     quality: String,
     codecs: String,
     pub uid: u64,
@@ -92,21 +88,21 @@ pub struct Client {
 impl Client {
     #[cfg(test)]
     pub fn for_test() -> Self {
+        Self::for_test_at("http://127.0.0.1:9")
+    }
+
+    #[cfg(test)]
+    pub fn for_test_at(base: &str) -> Self {
         Self {
             http: reqwest::Client::new(),
             token: String::new(),
+            api_base: base.into(),
+            rotor_base: base.into(),
             quality: "high".into(),
             codecs: "mp3".into(),
             uid: 0,
             display_name: "Test".into(),
         }
-    }
-
-    fn timestamp() -> f64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64()
     }
 
     pub fn quality(&self) -> &str {
@@ -129,6 +125,8 @@ impl Client {
         let mut client = Client {
             http,
             token: token.to_string(),
+            api_base: API.into(),
+            rotor_base: ROTOR_API.into(),
             quality: quality.to_string(),
             codecs: codecs.to_string(),
             uid: 0,
@@ -156,7 +154,7 @@ impl Client {
 
     fn get(&self, path: &str) -> reqwest::RequestBuilder {
         self.http
-            .get(format!("{API}{path}"))
+            .get(format!("{}{path}", self.api_base))
             .timeout(REQUEST_TIMEOUT)
             .header(
                 reqwest::header::AUTHORIZATION,
@@ -173,7 +171,7 @@ impl Client {
 
     fn post(&self, path: &str) -> reqwest::RequestBuilder {
         self.http
-            .post(format!("{API}{path}"))
+            .post(format!("{}{path}", self.api_base))
             .timeout(REQUEST_TIMEOUT)
             .header(
                 reqwest::header::AUTHORIZATION,
@@ -184,7 +182,7 @@ impl Client {
 
     fn rotor_post(&self, path: &str) -> reqwest::RequestBuilder {
         self.http
-            .post(format!("{ROTOR_API}{path}"))
+            .post(format!("{}{path}", self.rotor_base))
             .timeout(REQUEST_TIMEOUT)
             .header(
                 reqwest::header::AUTHORIZATION,
@@ -196,7 +194,7 @@ impl Client {
 
     fn rotor_get(&self, path: &str) -> reqwest::RequestBuilder {
         self.http
-            .get(format!("{ROTOR_API}{path}"))
+            .get(format!("{}{path}", self.rotor_base))
             .timeout(REQUEST_TIMEOUT)
             .header(
                 reqwest::header::AUTHORIZATION,
@@ -207,7 +205,11 @@ impl Client {
     }
 
     /// Start a fresh, non-persistent "My Wave" session with tuning seeds.
-    pub async fn start_wave(&self, settings: Option<&WaveSettings>) -> Result<WaveBatch> {
+    pub async fn start_wave(
+        &self,
+        settings: Option<&WaveSettings>,
+        sessions: &[SessionFeedbacks],
+    ) -> Result<WaveBatch> {
         let seeds = settings
             .map(WaveSettings::seeds)
             .unwrap_or_else(|| vec!["user:onyourwave".into()]);
@@ -218,6 +220,7 @@ impl Client {
                 "includeTracksInResponse": true,
                 "includeWaveModel": true,
                 "interactive": true,
+                "sessions": sessions,
             }));
 
         self.parse_wave_response(request).await
@@ -248,16 +251,13 @@ impl Client {
         &self,
         session_id: &str,
         queue: &[String],
-        feedbacks: &[Feedback],
+        sessions: &[SessionFeedbacks],
     ) -> Result<WaveBatch> {
         let request = self
             .rotor_post(&format!("/rotor/session/{session_id}/tracks"))
             .json(&serde_json::json!({
                 "queue": queue,
-                "feedbacks": feedbacks
-                    .iter()
-                    .map(|feedback| feedback.body(Self::timestamp()))
-                    .collect::<Vec<_>>(),
+                "sessions": sessions,
             }));
 
         self.parse_wave_response(request).await
@@ -427,109 +427,62 @@ impl Client {
 
     /// Record a playback in the account history. This is separate from Rotor
     /// feedback: `/plays` records listening history, while Rotor tunes Wave.
-    pub async fn play(
-        &self,
-        track_id: &str,
-        duration_secs: f64,
-        played_secs: f64,
-        change_reason: &str,
-        radio_session_id: Option<&str>,
-        batch_id: Option<&str>,
-    ) -> Result<()> {
-        let request = self.post("/plays").json(&serde_json::json!({
-            "trackId": track_id,
-            "from": "tuiya",
-            "timestamp": Self::timestamp(),
-            "duration": duration_secs,
-            "position": played_secs,
-            "totalPlayedSeconds": played_secs,
-            "changeReason": change_reason,
-            "radioSessionId": radio_session_id,
-            "batchId": batch_id,
-        }));
+    pub async fn play(&self, play: &serde_json::Value) -> Result<()> {
+        let request = self
+            .post("/plays")
+            .query(&[("clientNow", wave::timestamp())])
+            .json(&serde_json::json!({ "plays": [play] }));
         send_retrying(request, "the playback could not be recorded").await?;
         Ok(())
     }
 
-    /// Tell the wave what is happening to a track. Failures here are not
-    /// fatal: playback continues, the station just serves worse picks.
-    pub async fn wave_feedback(
-        &self,
-        session_id: &str,
-        batch_id: Option<&str>,
-        event: Feedback,
-    ) -> Result<()> {
-        let timestamp = Self::timestamp();
-
-        let body = event.body(timestamp);
-        let request = self
-            .rotor_post(&format!("/rotor/session/{session_id}/feedback/"))
-            .json(&serde_json::json!({
-                "event": body,
-                "batchId": batch_id,
-                "from": "tuiya-my-wave",
-            }));
-        send_retrying(request, "the wave rejected the event").await?;
-        Ok(())
-    }
-
-    /// Close a Wave session while switching to another one. The web client
-    /// uses the collection endpoint for this final feedback instead of
-    /// sending it to the old session's regular feedback URL.
-    pub async fn close_wave_session(
-        &self,
-        session_id: &str,
-        batch_id: Option<&str>,
-        event: Feedback,
-    ) -> Result<()> {
-        let request = self
-            .rotor_post("/rotor/sessions/feedbacks/")
-            .json(&serde_json::json!({
-                "feedbacks": [{
-                    "sessionId": session_id,
-                    "batchId": batch_id,
-                    "event": event.body(Self::timestamp()),
-                    "from": "tuiya-my-wave",
-                }],
-            }));
-        send_retrying(request, "the old wave session could not be closed").await?;
+    pub async fn flush_wave(&self, sessions: &[SessionFeedbacks]) -> Result<()> {
+        if !sessions.is_empty() {
+            let request = self
+                .rotor_post("/rotor/sessions/feedbacks/")
+                .json(&serde_json::json!({ "sessions": sessions }));
+            send_retrying(request, "the wave rejected the feedback").await?;
+        }
         Ok(())
     }
 }
 
-impl Feedback {
-    fn body(&self, timestamp: f64) -> serde_json::Value {
-        match self {
-            Feedback::RadioStarted => serde_json::json!({
-                "type": "radioStarted",
-                "timestamp": timestamp,
-                "from": "tuiya",
-            }),
-            Feedback::TrackStarted { track_id } => serde_json::json!({
-                "type": "trackStarted",
-                "timestamp": timestamp,
-                "trackId": track_id,
-            }),
-            Feedback::TrackFinished {
-                track_id,
-                played_secs,
-            } => serde_json::json!({
-                "type": "trackFinished",
-                "timestamp": timestamp,
-                "trackId": track_id,
-                "totalPlayedSeconds": played_secs,
-            }),
-            Feedback::Skip {
-                track_id,
-                played_secs,
-            } => serde_json::json!({
-                "type": "skip",
-                "timestamp": timestamp,
-                "trackId": track_id,
-                "totalPlayedSeconds": played_secs,
-            }),
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeReason {
+    Finish,
+    Skip,
+    BackSkip,
+    OtherTrack,
+}
+
+/// History uses a plain track ID and separate album ID, unlike Rotor.
+pub fn playback_report(
+    track: &Track,
+    started_at: String,
+    played: f64,
+    position: f64,
+    reason: ChangeReason,
+) -> serde_json::Value {
+    let mut play = serde_json::json!({
+        "playId": uuid::Uuid::new_v4().to_string(), "from": "tuiya",
+        "trackId": track.id, "timestamp": wave::timestamp(), "startTimestamp": started_at,
+        "trackLengthSeconds": track.duration.as_secs_f64(), "totalPlayedSeconds": played,
+        "endPositionSeconds": position, "changeReason": reason,
+    });
+    if let Some(album) = &track.album_id {
+        play["albumId"] = album.as_str().into();
+    }
+    if let Some(origin) = &track.wave_origin {
+        play["from"] = wave::FROM.into();
+        play["context"] = "radio".into();
+        play["contextItem"] = origin.session.seeds.join(",").into();
+        play["radioSessionId"] = origin.session.session_id.as_str().into();
+        if let Some(batch) = &origin.batch_id {
+            play["batchId"] = batch.as_str().into();
         }
     }
+    play
 }
 
 fn wave_choices(current: &WaveSettings, response: RawWheelResult) -> Result<WaveChoices> {

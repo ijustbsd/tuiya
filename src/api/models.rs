@@ -7,6 +7,7 @@ use serde_json::Value;
 #[derive(Debug, Clone)]
 pub struct Track {
     pub id: String,
+    pub wave_origin: Option<std::sync::Arc<super::wave::WaveOrigin>>,
     pub album_id: Option<String>,
     pub title: String,
     pub artists: String,
@@ -21,6 +22,10 @@ impl Track {
             || self.id.clone(),
             |album_id| format!("{}:{album_id}", self.id),
         )
+    }
+
+    pub fn is_ugc(&self) -> bool {
+        uuid::Uuid::try_parse(&self.id).is_ok()
     }
 
     pub fn label(&self) -> String {
@@ -42,6 +47,7 @@ impl From<RawTrack> for Track {
             .join(" & ");
         Track {
             id: raw.id,
+            wave_origin: None,
             album_id: raw
                 .album_id
                 .or_else(|| raw.albums.first().map(|album| album.id.clone())),

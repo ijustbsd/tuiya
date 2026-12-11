@@ -32,7 +32,8 @@ async fn main() -> Result<()> {
                 "Usage: tuiya [COMMAND]\n\n\
                  Run without arguments to start the player.\n\n\
                  Commands:\n\
-                 \x20 login        Sign in to Yandex Music through your browser\n\
+                 \x20 login        Sign in by device code, or by link if unsupported\n\
+                 \x20 login --link Sign in directly by link\n\
                  \x20 self-update  Install the latest release from GitHub\n\
                  \x20 version      Print the installed version\n\
                  \x20 help         Show this help"
@@ -40,8 +41,8 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         Command::Update => return update::run().await,
-        Command::Login => {
-            login::run(&mut Config::load_for_login()?).await?;
+        Command::Login(method) => {
+            login::run(&mut Config::load_for_login()?, method).await?;
             return Ok(());
         }
         Command::Play => {}
@@ -50,7 +51,7 @@ async fn main() -> Result<()> {
     let mut config = Config::load()?;
 
     let client = if config.token.trim().is_empty() {
-        login::run(&mut config).await?
+        login::run(&mut config, login::Method::Auto).await?
     } else {
         api::Client::new(&config.token, config.api_quality(), config.codecs())
             .await
@@ -77,7 +78,7 @@ enum Command {
     Version,
     Help,
     Update,
-    Login,
+    Login(login::Method),
 }
 
 fn command(args: &[String]) -> Result<Command> {
@@ -87,9 +88,12 @@ fn command(args: &[String]) -> Result<Command> {
             "version" => Ok(Command::Version),
             "help" => Ok(Command::Help),
             "self-update" => Ok(Command::Update),
-            "login" => Ok(Command::Login),
+            "login" => Ok(Command::Login(login::Method::Auto)),
             _ => bail!("Unknown command: {arg}. Run tuiya help for usage."),
         },
+        [cmd, flag] if cmd == "login" && flag == "--link" => {
+            Ok(Command::Login(login::Method::Link))
+        }
         _ => bail!("Unexpected arguments. Run tuiya help for usage."),
     }
 }
@@ -105,10 +109,15 @@ mod tests {
             ("self-update", Command::Update),
             ("version", Command::Version),
             ("help", Command::Help),
-            ("login", Command::Login),
+            ("login", Command::Login(login::Method::Auto)),
         ] {
             assert_eq!(command(&[arg.into()]).unwrap(), expected);
         }
+        assert_eq!(
+            command(&["login".into(), "--link".into()]).unwrap(),
+            Command::Login(login::Method::Link)
+        );
+        assert!(command(&["login".into(), "--unknown".into()]).is_err());
         for arg in ["self-updat", "--version", "-V", "--help", "-h"] {
             assert!(command(&[arg.into()]).is_err());
         }
