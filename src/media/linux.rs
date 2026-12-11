@@ -305,13 +305,14 @@ mod tests {
                 track: Track {
                     id: "42".into(),
                     album_id: None,
+                    wave_origin: None,
                     title: "First track".into(),
                     artists: "Artist".into(),
                     duration: Duration::from_secs(120),
                     available: true,
                 },
                 epoch: 1,
-                reported: true,
+                started_at: Some(String::new()),
             }),
             can_play: true,
         };

@@ -737,6 +737,7 @@ mod tests {
         app.wave.tracks = vec![Track {
             id: "1".into(),
             album_id: None,
+            wave_origin: None,
             title: "Очень длинное название трека для проверки интерфейса".into(),
             artists: "Исполнитель".into(),
             duration: Duration::from_secs(252),
@@ -749,6 +750,7 @@ mod tests {
         Track {
             id: "2".into(),
             album_id: None,
+            wave_origin: None,
             title: "Второй трек".into(),
             artists: "Другой исполнитель".into(),
             duration: Duration::from_secs(180),

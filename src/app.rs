@@ -12,7 +12,8 @@ use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 
 use crate::api::models::{SearchPage, Track, WaveBatch, WaveChoices, WaveSettings};
-use crate::api::{Client, Feedback};
+use crate::api::wave::{self, Event, FeedbackQueue, WaveOrigin, WaveSession};
+use crate::api::{ChangeReason, Client, playback_report};
 use crate::audio::Audio;
 use crate::cache;
 use crate::config::{Config, Preferences};
@@ -146,8 +147,8 @@ pub struct Playing {
     pub index: usize,
     pub track: Track,
     pub epoch: u64,
-    /// trackStarted was already reported to the wave — do not repeat it.
-    pub reported: bool,
+    /// Set on actual playback, not when a new track is selected or loaded paused.
+    pub started_at: Option<String>,
 }
 
 /// Results from background tasks land here.
@@ -212,10 +213,12 @@ pub struct App {
     preferences: Preferences,
     pub settings: Option<Settings>,
 
-    wave_batch_id: Option<String>,
-    wave_session_id: Option<String>,
+    wave_session: Option<Arc<WaveSession>>,
+    wave_started: bool,
+    wave_last_played: Option<usize>,
     wave_requested: bool,
-    wave_feedbacks: Vec<Feedback>,
+    wave_feedbacks: Arc<FeedbackQueue>,
+    play_reports: tokio::task::JoinSet<()>,
     wave_generation: u64,
     /// The wave ran dry: play as soon as the next batch arrives.
     wave_autoplay_pending: bool,
@@ -275,10 +278,12 @@ impl App {
             pause_on_load: false,
             preferences,
             settings: None,
-            wave_batch_id: None,
-            wave_session_id: None,
+            wave_session: None,
+            wave_started: false,
+            wave_last_played: None,
             wave_requested: false,
-            wave_feedbacks: Vec::new(),
+            wave_feedbacks: Arc::default(),
+            play_reports: Default::default(),
             wave_generation: 0,
             wave_autoplay_pending: false,
             search_query: String::new(),
@@ -368,8 +373,21 @@ impl App {
             }
         }
 
+        self.finish_playing(ChangeReason::OtherTrack);
         self.audio.stop();
-        Ok(())
+        // Give the last track a chance to reach the server without trapping
+        // the user in the terminal if the connection has gone away.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            if !self.wave_feedbacks.is_empty() {
+                self.wave_feedbacks
+                    .send(async |sessions| self.api.flush_wave(sessions).await)
+                    .await?;
+            }
+            while self.play_reports.join_next().await.is_some() {}
+            Ok(())
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out sending final playback reports"))?
     }
 
     // --- Background loading -----------------------------------------------
@@ -403,33 +421,45 @@ impl App {
         let tx = self.tx.clone();
         let generation = self.wave_generation;
         let settings = self.wave_settings.clone();
+        let feedbacks = Arc::clone(&self.wave_feedbacks);
         self.wave_requested = true;
         self.wave_autoplay_pending = autoplay;
         tokio::spawn(async move {
             let _ = tx.send(Message::Wave {
                 generation,
-                result: api.start_wave(settings.as_ref()).await,
+                result: feedbacks
+                    .send(async |sessions| api.start_wave(settings.as_ref(), sessions).await)
+                    .await,
             });
         });
     }
 
-    fn request_more_wave(&mut self) {
+    /// The ordinary web queue ends at the first unplayed recommendation after
+    /// the current/last played entry, not at the end of the prefetched list.
+    fn rotor_queue(&self, current: usize) -> Vec<String> {
+        let end = self
+            .wave_last_played
+            .unwrap_or(current)
+            .max(current)
+            .saturating_add(2)
+            .min(self.wave.tracks.len());
+        let mut ids: Vec<_> = self.wave.tracks[..end]
+            .iter()
+            .rev()
+            .filter(|t| !t.is_ugc())
+            .take(100)
+            .map(Track::radio_id)
+            .collect();
+        ids.reverse();
+        ids
+    }
+
+    fn request_more_wave(&mut self, current: usize) {
         if self.wave_requested {
             return;
         }
-        let queue: Vec<String> = self
-            .wave
-            .tracks
-            .iter()
-            .rev()
-            .take(2)
-            .rev()
-            .map(|track| track.radio_id())
-            .collect();
-        if queue.is_empty() {
-            return;
-        }
-        let Some(session_id) = self.wave_session_id.clone() else {
+        let queue = self.rotor_queue(current);
+        let Some(session) = self.wave_session.clone() else {
             return;
         };
         self.wave_requested = true;
@@ -437,12 +467,15 @@ impl App {
         let api = Arc::clone(&self.api);
         let tx = self.tx.clone();
         let generation = self.wave_generation;
-        let feedbacks = self.wave_feedbacks.clone();
-        self.wave_feedbacks.clear();
+        let feedbacks = Arc::clone(&self.wave_feedbacks);
         tokio::spawn(async move {
             let _ = tx.send(Message::Wave {
                 generation,
-                result: api.wave_tracks(&session_id, &queue, &feedbacks).await,
+                result: feedbacks
+                    .send(async |sessions| {
+                        api.wave_tracks(&session.session_id, &queue, sessions).await
+                    })
+                    .await,
             });
         });
     }
@@ -581,6 +614,13 @@ impl App {
             return;
         };
 
+        let leaving_wave =
+            self.playing.as_ref().is_some_and(|p| p.tab == Tab::Wave) && tab != Tab::Wave;
+        self.finish_playing(ChangeReason::OtherTrack);
+        if leaving_wave {
+            self.flush_wave();
+        }
+        self.wave_autoplay_pending = false;
         self.epoch += 1;
         let epoch = self.epoch;
 
@@ -600,14 +640,11 @@ impl App {
             index,
             track: track.clone(),
             epoch,
-            reported: false,
+            started_at: None,
         });
 
         self.fetch_track(track.id, epoch);
 
-        if tab == Tab::Wave && index + WAVE_REFILL_MARGIN >= self.wave.tracks.len() {
-            self.request_more_wave();
-        }
         if tab == Tab::Search && index + SEARCH_REFILL_MARGIN >= self.search.tracks.len() {
             self.request_more_search();
         }
@@ -617,16 +654,22 @@ impl App {
     fn advance(&mut self, tab: Tab, index: usize) {
         match tab {
             Tab::Wave => match self.next_available(Tab::Wave, index + 1) {
-                Some(next) => self.play_index(Tab::Wave, next),
+                Some(next) => {
+                    if index + WAVE_REFILL_MARGIN >= self.wave.tracks.len() {
+                        self.request_more_wave(index);
+                    }
+                    self.play_index(Tab::Wave, next);
+                }
                 None => {
                     // The audio keeps reporting `ended` until a new track
                     // starts; drop the finished track so poll_audio does not
                     // re-report it on every tick while the refill is in flight.
                     self.playing = None;
                     self.loading_track = false;
+                    self.audio.stop();
                     self.wave_autoplay_pending = true;
                     self.set_notice(NoticeKind::Info, "The wave is picking the next tracks…");
-                    self.request_more_wave();
+                    self.request_more_wave(index);
                 }
             },
             Tab::Likes | Tab::Search => {
@@ -644,113 +687,82 @@ impl App {
         }
     }
 
-    /// Seconds of the track that actually played — the wave wants this.
-    fn played_secs(&self) -> f64 {
-        self.audio.state().position.as_secs_f64()
-    }
-
-    fn report(&self, event: Feedback) {
-        let Some(session_id) = self.wave_session_id.clone() else {
-            return;
-        };
-        let api = Arc::clone(&self.api);
-        let batch_id = if matches!(&event, Feedback::RadioStarted) {
-            None
-        } else {
-            self.wave_batch_id.clone()
-        };
-        tokio::spawn(async move {
-            let _ = api
-                .wave_feedback(&session_id, batch_id.as_deref(), event)
-                .await;
-        });
-    }
-
-    fn report_play(&self, playing: &Playing, played_secs: f64, reason: &str) {
-        if !playing.reported {
+    fn flush_wave(&self) {
+        if self.wave_feedbacks.is_empty() {
             return;
         }
+        let feedbacks = Arc::clone(&self.wave_feedbacks);
         let api = Arc::clone(&self.api);
-        let track_id = playing.track.radio_id();
-        let duration_secs = playing.track.duration.as_secs_f64();
-        let session_id = (playing.tab == Tab::Wave)
-            .then(|| self.wave_session_id.clone())
-            .flatten();
-        let batch_id = (playing.tab == Tab::Wave)
-            .then(|| self.wave_batch_id.clone())
-            .flatten();
-        let reason = reason.to_string();
+        let tx = self.tx.clone();
         tokio::spawn(async move {
-            let _ = api
-                .play(
-                    &track_id,
-                    duration_secs,
-                    played_secs,
-                    &reason,
-                    session_id.as_deref(),
-                    batch_id.as_deref(),
-                )
-                .await;
+            if let Err(error) = feedbacks
+                .send(async |sessions| api.flush_wave(sessions).await)
+                .await
+            {
+                let _ = tx.send(Message::Notice(format!("Wave feedback pending: {error:#}")));
+            }
         });
     }
 
-    fn close_wave_session(&self) {
-        let Some(session_id) = self.wave_session_id.clone() else {
+    /// Consume the outgoing play once, whether changed by the decoder, the
+    /// keyboard or system controls. Merely loading a track is not a play.
+    fn finish_playing(&mut self, reason: ChangeReason) {
+        let Some(playing) = self.playing.take() else {
             return;
         };
-        let Some(playing) = self
-            .playing
-            .as_ref()
-            .filter(|playing| playing.tab == Tab::Wave && playing.reported)
-        else {
+        let Some(started_at) = playing.started_at else {
             return;
         };
-
+        let track = playing.track;
+        let audio = self.audio.state();
+        let played = audio.played.as_secs_f64();
+        let length = track.duration.as_secs_f64();
+        let play = playback_report(
+            &track,
+            started_at,
+            played,
+            audio.position.as_secs_f64(),
+            reason,
+        );
+        if let Some(origin) = &track.wave_origin
+            && !track.is_ugc()
+        {
+            let track_id = track.radio_id();
+            let event = if reason == ChangeReason::Finish {
+                Event::TrackFinished {
+                    track_id,
+                    total_played_seconds: played,
+                    track_length_seconds: (length > 0.0).then_some(length),
+                }
+            } else {
+                Event::Skip {
+                    track_id,
+                    total_played_seconds: played,
+                }
+            };
+            self.wave_feedbacks.push(origin, event);
+        }
         let api = Arc::clone(&self.api);
-        let batch_id = self.wave_batch_id.clone();
-        let event = Feedback::Skip {
-            track_id: playing.track.radio_id(),
-            played_secs: self.played_secs(),
-        };
-        tokio::spawn(async move {
-            let _ = api
-                .close_wave_session(&session_id, batch_id.as_deref(), event)
-                .await;
+        let tx = self.tx.clone();
+        while self.play_reports.try_join_next().is_some() {}
+        self.play_reports.spawn(async move {
+            if let Err(error) = api.play(&play).await {
+                let _ = tx.send(Message::Notice(format!("Playback history: {error:#}")));
+            }
         });
     }
 
     fn next_track(&mut self, skipped: bool) {
-        let Some(playing) = self.playing.clone() else {
+        let Some(playing) = self.playing.as_ref() else {
             return;
         };
-        if playing.tab == Tab::Wave {
-            let played_secs = self.played_secs();
-            self.report_play(
-                &playing,
-                played_secs,
-                if skipped { "skip" } else { "trackFinished" },
-            );
-            if playing.reported {
-                self.wave_feedbacks.push(if skipped {
-                    Feedback::Skip {
-                        track_id: playing.track.radio_id(),
-                        played_secs,
-                    }
-                } else {
-                    Feedback::TrackFinished {
-                        track_id: playing.track.radio_id(),
-                        played_secs,
-                    }
-                });
-            }
+        let (tab, index) = (playing.tab, playing.index);
+        self.finish_playing(if skipped {
+            ChangeReason::Skip
         } else {
-            self.report_play(
-                &playing,
-                self.played_secs(),
-                if skipped { "skip" } else { "trackFinished" },
-            );
-        }
-        self.advance(playing.tab, playing.index);
+            ChangeReason::Finish
+        });
+        self.advance(tab, index);
     }
 
     fn previous_track(&mut self) {
@@ -761,7 +773,27 @@ impl App {
             self.set_notice(NoticeKind::Info, "This is the first track in the queue");
             return;
         }
+        self.finish_playing(ChangeReason::BackSkip);
         self.play_index(playing.tab, playing.index - 1);
+    }
+
+    fn wave_track_started(&mut self, track: &Track, index: usize) {
+        if let Some(origin) = &track.wave_origin {
+            self.wave_last_played = Some(self.wave_last_played.unwrap_or(index).max(index));
+            if !self.wave_started {
+                self.wave_feedbacks
+                    .push(origin, Event::RadioStarted { from: wave::FROM });
+                self.wave_started = true;
+            }
+            if !track.is_ugc() {
+                self.wave_feedbacks.push(
+                    origin,
+                    Event::TrackStarted {
+                        track_id: track.radio_id(),
+                    },
+                );
+            }
+        }
     }
 
     /// Once per frame, check whether the track ended on its own.
@@ -791,17 +823,16 @@ impl App {
             return;
         }
 
-        if state.loaded && !playing.reported {
+        if (state.loaded || state.ended) && playing.started_at.is_none() {
             self.loading_track = false;
+            if state.paused {
+                return;
+            }
             self.notice = None;
             if let Some(current) = self.playing.as_mut() {
-                current.reported = true;
+                current.started_at = Some(wave::timestamp());
             }
-            if playing.tab == Tab::Wave {
-                self.report(Feedback::TrackStarted {
-                    track_id: playing.track.radio_id(),
-                });
-            }
+            self.wave_track_started(&playing.track, playing.index);
             self.prefetch(playing.tab, playing.index);
 
             let directory = self.cache_dir.clone();
@@ -836,16 +867,32 @@ impl App {
                 {
                     self.notice = None;
                 }
-                if batch.batch_id.is_some() {
-                    self.wave_batch_id = batch.batch_id.clone();
+                if let Some(id) = batch.session_id
+                    && self
+                        .wave_session
+                        .as_ref()
+                        .is_none_or(|s| s.session_id != id)
+                {
+                    self.wave_session = Some(Arc::new(WaveSession {
+                        session_id: id,
+                        seeds: self.wave_settings.clone().unwrap_or_default().seeds,
+                    }));
+                    self.wave_started = false;
                 }
-                if let Some(session_id) = batch.session_id {
-                    self.wave_session_id = Some(session_id);
-                    self.report(Feedback::RadioStarted);
-                }
+                let origin = self.wave_session.as_ref().map(|session| {
+                    Arc::new(WaveOrigin {
+                        session: Arc::clone(session),
+                        batch_id: batch.batch_id,
+                    })
+                });
                 let was_empty = self.wave.tracks.is_empty();
                 let resume_from = self.wave.tracks.len();
-                self.wave.tracks.extend(batch.tracks);
+                self.wave
+                    .tracks
+                    .extend(batch.tracks.into_iter().map(|mut track| {
+                        track.wave_origin = origin.clone();
+                        track
+                    }));
 
                 if self.wave_autoplay_pending && !self.wave.tracks.is_empty() {
                     self.wave_autoplay_pending = false;
@@ -1191,19 +1238,23 @@ impl App {
     }
 
     fn restart_wave_with(&mut self, settings: WaveSettings) {
-        self.close_wave_session();
         let autoplay = self
             .playing
             .as_ref()
             .is_some_and(|playing| playing.tab == Tab::Wave);
+        if autoplay {
+            self.finish_playing(ChangeReason::OtherTrack);
+            self.audio.stop();
+            self.loading_track = false;
+        }
         self.wave_settings = Some(settings);
         self.wave_choices = None;
         self.wave_generation += 1;
         self.wave = Queue::default();
-        self.wave_batch_id = None;
-        self.wave_session_id = None;
+        self.wave_session = None;
+        self.wave_started = false;
+        self.wave_last_played = None;
         self.wave_requested = false;
-        self.wave_feedbacks.clear();
         self.set_notice(NoticeKind::Info, "Starting a new Wave session…");
         self.start_wave(autoplay);
         self.load_wave_choices();
@@ -1244,8 +1295,9 @@ impl App {
                 self.audio.set_paused(paused);
             }
             Event::Stop => {
+                self.finish_playing(ChangeReason::OtherTrack);
+                self.flush_wave();
                 self.audio.stop();
-                self.playing = None;
                 self.wave.playing = None;
                 self.likes.playing = None;
                 self.search.playing = None;
@@ -1388,6 +1440,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod wave_http;
 
     fn test_app() -> App {
         App::new(
@@ -1475,6 +1528,7 @@ mod tests {
                 tracks: vec![Track {
                     id: "1".into(),
                     album_id: None,
+                    wave_origin: None,
                     title: "Track".into(),
                     artists: String::new(),
                     duration: Duration::from_secs(60),
@@ -1531,6 +1585,79 @@ mod tests {
         assert_eq!(app.view, View::Wave);
     }
 
+    fn wave_track(id: usize) -> Track {
+        Track {
+            id: id.to_string(),
+            album_id: Some("7".into()),
+            wave_origin: None,
+            title: "Track".into(),
+            artists: String::new(),
+            duration: Duration::from_secs(60),
+            available: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn skipping_wave_tracks_preserves_the_queue_and_refills_only_near_the_end() {
+        let mut app = test_app();
+        app.on_message(Message::Wave {
+            generation: 0,
+            result: Ok(WaveBatch {
+                session_id: Some("session".into()),
+                batch_id: Some("A".into()),
+                tracks: (1..=4).map(wave_track).collect(),
+            }),
+        });
+        app.play_index(Tab::Wave, 0);
+        app.wave.cursor = 3;
+        for index in 1..=3 {
+            app.on_key(key(KeyCode::Char('n')));
+            assert_eq!(app.wave.playing, Some(index));
+            assert_eq!(app.wave.cursor, 3);
+            assert_eq!(app.wave_requested, index == 3);
+            assert_eq!(
+                app.wave
+                    .tracks
+                    .iter()
+                    .map(|t| t.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["1", "2", "3", "4"]
+            );
+        }
+        app.on_message(Message::Wave {
+            generation: 0,
+            result: Ok(WaveBatch {
+                session_id: None,
+                batch_id: Some("B".into()),
+                tracks: vec![wave_track(5)],
+            }),
+        });
+        assert_eq!(app.wave.playing, Some(3));
+        assert_eq!(
+            app.wave
+                .tracks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2", "3", "4", "5"]
+        );
+    }
+
+    #[test]
+    fn rotor_queue_ends_at_playback_frontier_and_keeps_at_most_100_non_ugc_ids() {
+        let mut app = test_app();
+        app.wave.tracks = (0..120).map(wave_track).collect();
+        app.wave.tracks[103].id = "eaf13cbe-a6bc-4107-82cf-7f60d5484d2f".into();
+        app.wave_last_played = Some(104);
+        app.wave.cursor = 119;
+        // Moving back does not erase the part of the Wave already reached.
+        let ids = app.rotor_queue(1);
+        assert_eq!(ids.len(), 100);
+        assert_eq!(ids.first().unwrap(), "5:7");
+        assert_eq!(ids.last().unwrap(), "105:7");
+        assert_eq!(app.rotor_queue(119).last().unwrap(), "119:7");
+    }
+
     // A reactor is needed because next_track spawns the play report.
     #[tokio::test]
     async fn exhausted_wave_clears_the_finished_track_once() {
@@ -1538,6 +1665,13 @@ mod tests {
         let track = Track {
             id: "1".into(),
             album_id: None,
+            wave_origin: Some(Arc::new(WaveOrigin {
+                session: Arc::new(WaveSession {
+                    session_id: "s".into(),
+                    seeds: vec![],
+                }),
+                batch_id: Some("A".into()),
+            })),
             title: "Track".into(),
             artists: String::new(),
             duration: Duration::from_secs(60),
@@ -1551,17 +1685,26 @@ mod tests {
             track,
             epoch: 1,
             // A track that played to the end was reported when it started.
-            reported: true,
+            started_at: Some(wave::timestamp()),
         });
 
         app.next_track(false);
         assert!(app.playing.is_none());
         assert!(app.wave_autoplay_pending);
-        assert_eq!(app.wave_feedbacks.len(), 1);
+        assert!(!app.wave_feedbacks.is_empty());
 
         // The audio keeps reporting `ended`; it must not be handled again.
         app.next_track(false);
-        assert_eq!(app.wave_feedbacks.len(), 1);
+        app.wave_feedbacks
+            .send(async |sessions| {
+                let payload = serde_json::to_value(sessions)?;
+                let events = payload[0]["feedbacks"].as_array().unwrap();
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0]["event"]["type"], "trackFinished");
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[test]
