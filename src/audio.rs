@@ -44,6 +44,8 @@ enum Command {
 pub struct AudioState {
     pub epoch: u64,
     pub position: Duration,
+    /// Cumulative decoder progress, excluding jumps on the timeline.
+    pub played: Duration,
     /// Changes after each successful seek, including seeks smaller than a tick.
     pub seek_serial: u64,
     pub paused: bool,
@@ -56,6 +58,19 @@ pub struct AudioState {
     pub error: Option<String>,
     /// A non-fatal complaint worth showing, such as a refused seek.
     pub notice: Option<String>,
+}
+
+impl AudioState {
+    fn observe_position(&mut self, position: Duration) {
+        self.played += position.saturating_sub(self.position);
+        self.position = position;
+    }
+
+    fn after_seek(&mut self, before: Duration, after: Duration) {
+        self.observe_position(before);
+        self.position = after;
+        self.seek_serial = self.seek_serial.wrapping_add(1);
+    }
 }
 
 /// A handle to the audio thread. Every call here is non-blocking: the real
@@ -212,6 +227,7 @@ fn run(sink: MixerDeviceSink, rx: Receiver<Command>, state: Arc<Mutex<AudioState
                         player = Some(fresh);
                         loaded = Some(Loaded { buffer, duration });
                         snapshot.loaded = true;
+                        snapshot.paused = paused;
                     }
                     Err(e) => {
                         loaded = None;
@@ -247,6 +263,7 @@ fn run(sink: MixerDeviceSink, rx: Receiver<Command>, state: Arc<Mutex<AudioState
                 let mut snapshot = state.lock().expect("audio state mutex poisoned");
                 snapshot.loaded = false;
                 snapshot.position = Duration::ZERO;
+                snapshot.played = Duration::ZERO;
                 snapshot.paused = false;
                 snapshot.ended = false;
                 snapshot.error = None;
@@ -260,30 +277,15 @@ fn run(sink: MixerDeviceSink, rx: Receiver<Command>, state: Arc<Mutex<AudioState
             }
             Ok(Command::SeekBy(delta)) => {
                 if let Some(player) = &player {
-                    let current = player.get_pos().as_secs_f64();
-                    let wanted = (current + delta).max(0.0);
-                    let (succeeded, message) = seek(player, wanted, loaded.as_ref());
-                    let mut snapshot = state.lock().expect("audio state mutex poisoned");
-                    if succeeded {
-                        snapshot.seek_serial = snapshot.seek_serial.wrapping_add(1);
-                    }
-                    if message.is_some() {
-                        snapshot.notice = message;
-                    }
+                    let current = player.get_pos();
+                    let wanted = (current.as_secs_f64() + delta).max(0.0);
+                    seek(player, wanted, loaded.as_ref(), &state);
                 }
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Ok(Command::SeekTo(position)) => {
                 if let Some(player) = &player {
-                    let (succeeded, message) =
-                        seek(player, position.as_secs_f64(), loaded.as_ref());
-                    let mut snapshot = state.lock().expect("audio state mutex poisoned");
-                    if succeeded {
-                        snapshot.seek_serial = snapshot.seek_serial.wrapping_add(1);
-                    }
-                    if message.is_some() {
-                        snapshot.notice = message;
-                    }
+                    seek(player, position.as_secs_f64(), loaded.as_ref(), &state);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -293,7 +295,7 @@ fn run(sink: MixerDeviceSink, rx: Receiver<Command>, state: Arc<Mutex<AudioState
         if let Some(active) = &player {
             let mut snapshot = state.lock().expect("audio state mutex poisoned");
             if snapshot.loaded {
-                snapshot.position = active.get_pos();
+                snapshot.observe_position(active.get_pos());
                 snapshot.paused = active.is_paused();
                 if active.empty() {
                     snapshot.ended = true;
@@ -304,18 +306,20 @@ fn run(sink: MixerDeviceSink, rx: Receiver<Command>, state: Arc<Mutex<AudioState
     }
 }
 
-fn seek(player: &Player, wanted: f64, loaded: Option<&Loaded>) -> (bool, Option<String>) {
+fn seek(player: &Player, wanted: f64, loaded: Option<&Loaded>, state: &Mutex<AudioState>) {
     let wanted = loaded.map_or(wanted, |track| wanted.min(track.duration.as_secs_f64()));
     let (target, clamped) = clamp_seek(wanted, loaded);
-    if let Err(e) = player.try_seek(Duration::from_secs_f64(target)) {
-        (false, Some(format!("seek failed: {e}")))
-    } else if clamped {
-        (
-            true,
-            Some("seek limited to the downloaded part".to_string()),
-        )
-    } else {
-        (true, None)
+    let before = player.get_pos();
+    let result = player.try_seek(Duration::from_secs_f64(target));
+    let mut snapshot = state.lock().expect("audio state mutex poisoned");
+    match result {
+        Ok(()) => {
+            snapshot.after_seek(before, player.get_pos());
+            if clamped {
+                snapshot.notice = Some("seek limited to the downloaded part".into());
+            }
+        }
+        Err(error) => snapshot.notice = Some(format!("seek failed: {error}")),
     }
 }
 
@@ -362,6 +366,20 @@ fn open(source: TrackSource) -> Result<Decoder<TrackSource>> {
 mod tests {
     use super::*;
     use crate::stream::SharedBuffer;
+
+    #[test]
+    fn listened_time_excludes_seeks_and_pauses_but_counts_replayed_audio() {
+        let mut state = AudioState::default();
+        let secs = Duration::from_secs;
+        state.observe_position(secs(10));
+        state.after_seek(secs(11), secs(60));
+        state.observe_position(secs(64));
+        state.observe_position(secs(64)); // paused
+        state.after_seek(secs(64), secs(2));
+        state.observe_position(secs(5));
+        assert_eq!(state.position, secs(5));
+        assert_eq!(state.played, secs(18));
+    }
 
     fn streaming(len: u64, downloaded: usize, secs: u64) -> Loaded {
         let buffer = SharedBuffer::new(len);
