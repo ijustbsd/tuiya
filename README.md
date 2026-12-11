@@ -86,19 +86,15 @@ cargo build --release --locked
 
 ## Configuration
 
-On the first run, tuiya opens a browser sign-in. Allow access to Yandex Music,
-then copy the full address after the redirect and paste it into the terminal.
-Input is hidden. tuiya extracts and checks the token, then saves it with mode
-`600`. You can also paste an OAuth token directly.
+If no token is configured, `tuiya` starts sign-in automatically. Open the Yandex
+page shown in the terminal on this or another device, then enter the short code.
 
-To sign in again or switch accounts:
+If Yandex reports that device sign-in is not supported, `tuiya` switches to
+link sign-in. Paste the full redirect URL into the terminal prompt. Input is
+hidden. Declining access or letting the code expire ends the sign-in attempt.
 
-```sh
-tuiya login
-```
-
-If the browser does not open automatically, open the link printed in the
-terminal. Press `Ctrl-C` to cancel. Login keeps your existing settings.
+Run `tuiya login` to switch accounts, or `tuiya login --link` to skip the
+device code.
 
 `~/.config/tuiya/config.toml`:
 
@@ -111,9 +107,6 @@ volume = 1.0             # startup volume: 0.0–2.0 (100% = 1.0)
 ```
 
 `TUIYA_TOKEN` overrides the token from the config file.
-
-For manual sign-in, use [Yandex OAuth](https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d).
-The token is the `access_token` value after `#` in the redirected URL.
 
 The token grants full access to the account, so keep the config at mode `600`
 and out of version control.
