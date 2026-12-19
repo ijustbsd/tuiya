@@ -1,15 +1,16 @@
 use std::time::Duration;
 
-use ratatui::Frame;
+use ratatui::backend::Backend;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, Borders, Cell, Clear, HighlightSpacing, Paragraph, Row, Table, Wrap,
 };
+use ratatui::{Frame, Terminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Focus, LayoutMode, NoticeKind, Tab};
+use crate::app::{App, Focus, LayoutMode, NoticeKind, Playing, Tab};
 use crate::settings::Settings;
 use crate::wave_settings::WaveSettingsDialog;
 
@@ -19,19 +20,70 @@ const SUCCESS: Color = Color::Green;
 const ERROR: Color = Color::Red;
 const PLAYING: Color = Color::LightYellow;
 
-pub fn render(frame: &mut Frame, app: &mut App) {
+#[derive(Default)]
+pub struct Renderer {
+    last: Option<TickState>,
+}
+
+impl Renderer {
+    pub fn draw<B: Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        app: &mut App,
+        force: bool,
+    ) -> Result<(), B::Error> {
+        if !force
+            && let Some(last) = &self.last
+            && (last.fully_covered || *last == TickState::new(app, last.player_width))
+        {
+            return Ok(());
+        }
+
+        // Audio can change during a draw. Remember exactly what was rendered.
+        let mut drawn = None;
+        terminal.draw(|frame| drawn = Some(render(frame, app)))?;
+        self.last = drawn;
+        Ok(())
+    }
+}
+
+/// Only these parts of the screen can change between input and background events.
+#[derive(PartialEq, Eq)]
+struct TickState {
+    fully_covered: bool,
+    player_width: u16,
+    player: Option<PlayerLine>,
+    notice: Option<(NoticeKind, String)>,
+}
+
+impl TickState {
+    fn new(app: &App, player_width: u16) -> Self {
+        Self {
+            fully_covered: false,
+            player_width,
+            player: app
+                .playing
+                .as_ref()
+                .map(|playing| PlayerLine::new(app, playing, player_width)),
+            notice: app.notice.as_ref().map(|n| (n.kind, n.text.clone())),
+        }
+    }
+}
+
+fn render(frame: &mut Frame, app: &mut App) -> TickState {
     let area = frame.area();
     let mode = layout_mode(area);
     app.layout_mode = mode;
 
-    if mode == LayoutMode::Wide && app.sidebar.wide_visible {
+    let main = if mode == LayoutMode::Wide && app.sidebar.wide_visible {
         let [sidebar, main] =
             Layout::horizontal([Constraint::Length(26), Constraint::Fill(1)]).areas(area);
         render_sidebar(frame, sidebar, app);
-        render_main(frame, main, app, mode);
+        main
     } else {
-        render_main(frame, area, app, mode);
-    }
+        area
+    };
+    let mut state = render_main(frame, main, app, mode);
 
     if mode != LayoutMode::Wide && app.sidebar.overlay_open {
         let player_height = player_height(mode);
@@ -46,14 +98,15 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 
     if let Some(settings) = &mut app.settings {
-        render_settings(frame, settings);
+        state.fully_covered |= render_settings(frame, settings) == area;
     }
     if let Some(settings) = &mut app.wave_settings_dialog {
-        render_wave_settings(frame, settings);
+        state.fully_covered |= render_wave_settings(frame, settings) == area;
     }
     if app.help_open {
-        render_help(frame);
+        state.fully_covered |= render_help(frame) == area;
     }
+    state
 }
 
 fn layout_mode(area: Rect) -> LayoutMode {
@@ -66,7 +119,7 @@ fn layout_mode(area: Rect) -> LayoutMode {
     }
 }
 
-fn render_main(frame: &mut Frame, area: Rect, app: &mut App, mode: LayoutMode) {
+fn render_main(frame: &mut Frame, area: Rect, app: &mut App, mode: LayoutMode) -> TickState {
     let player_height = player_height(mode);
     let [header, list, player, footer] = Layout::vertical([
         Constraint::Length(1),
@@ -83,13 +136,14 @@ fn render_main(frame: &mut Frame, area: Rect, app: &mut App, mode: LayoutMode) {
     } else {
         player
     };
-    render_player(frame, player, app, mode);
+    let state = render_player(frame, player, app);
     let footer = if mode == LayoutMode::Wide && app.sidebar.wide_visible {
         inset_left(footer, 1)
     } else {
         footer
     };
     render_footer(frame, footer, app, mode);
+    state
 }
 
 fn inset_left(area: Rect, amount: u16) -> Rect {
@@ -301,29 +355,70 @@ fn render_list(frame: &mut Frame, area: Rect, app: &mut App, mode: LayoutMode) {
     frame.render_stateful_widget(table, area, &mut queue.state);
 }
 
-fn render_player(frame: &mut Frame, area: Rect, app: &App, mode: LayoutMode) {
-    let audio = app.audio_state();
+#[derive(PartialEq, Eq)]
+struct PlayerLine {
+    epoch: u64,
+    icon: &'static str,
+    suffix: String,
+    width: usize,
+    filled: usize,
+}
+
+impl PlayerLine {
+    fn new(app: &App, playing: &Playing, player_width: u16) -> Self {
+        let audio = app.audio_state();
+        let icon = if app.loading_track {
+            "…"
+        } else if audio.paused {
+            "Ⅱ"
+        } else {
+            "▶"
+        };
+
+        let total = playing.track.duration;
+        let position = audio.position.min(total);
+        let suffix = format!(
+            "  {} / {}  Vol {}%{}",
+            format_duration(position),
+            format_duration(total),
+            (app.volume * 100.0).round() as i32,
+            if app.shuffle { "  shuffle" } else { "" },
+        );
+        let width = (player_width as usize)
+            .saturating_sub(UnicodeWidthStr::width(suffix.as_str()))
+            .max(1);
+        let ratio = if total.is_zero() {
+            0.0
+        } else {
+            position.as_secs_f64() / total.as_secs_f64()
+        };
+        let filled = ((ratio * width as f64).round() as usize).min(width);
+
+        Self {
+            epoch: playing.epoch,
+            icon,
+            suffix,
+            width,
+            filled,
+        }
+    }
+}
+
+fn render_player(frame: &mut Frame, area: Rect, app: &App) -> TickState {
     let block = Block::default()
         .borders(Borders::TOP)
         .border_style(Style::new().fg(MUTED));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let Some(playing) = app.playing.as_ref() else {
+    let state = TickState::new(app, inner.width);
+    let (Some(playing), Some(line)) = (&app.playing, &state.player) else {
         frame.render_widget(
             Paragraph::new("Nothing playing — press Enter to start the highlighted track")
                 .style(Style::new().fg(MUTED)),
             inner,
         );
-        return;
-    };
-
-    let icon = if app.loading_track {
-        "…"
-    } else if audio.paused {
-        "Ⅱ"
-    } else {
-        "▶"
+        return state;
     };
 
     let heart = if app.is_liked(&playing.track.id) {
@@ -333,7 +428,7 @@ fn render_player(frame: &mut Frame, area: Rect, app: &App, mode: LayoutMode) {
     };
 
     let now = Line::from(vec![
-        Span::styled(format!("{icon} "), Style::new().fg(ACCENT)),
+        Span::styled(format!("{} ", line.icon), Style::new().fg(ACCENT)),
         Span::styled(
             playing.track.artists.clone(),
             Style::new().fg(ACCENT).bold(),
@@ -343,29 +438,13 @@ fn render_player(frame: &mut Frame, area: Rect, app: &App, mode: LayoutMode) {
         heart,
     ]);
 
-    let total = playing.track.duration;
-    let position = audio.position.min(total);
-    let suffix = format!(
-        "  {} / {}  Vol {}%{}",
-        format_duration(position),
-        format_duration(total),
-        (app.volume * 100.0).round() as i32,
-        if app.shuffle { "  shuffle" } else { "" },
-    );
-    let width = (inner.width as usize)
-        .saturating_sub(UnicodeWidthStr::width(suffix.as_str()))
-        .max(1);
-    let ratio = if total.is_zero() {
-        0.0
-    } else {
-        position.as_secs_f64() / total.as_secs_f64()
-    };
-    let filled = ((ratio * width as f64).round() as usize).min(width);
-
     let progress = Line::from(vec![
-        Span::styled("█".repeat(filled), Style::new().fg(ACCENT)),
-        Span::styled("░".repeat(width - filled), Style::new().fg(Color::DarkGray)),
-        Span::styled(suffix, Style::new().fg(MUTED)),
+        Span::styled("█".repeat(line.filled), Style::new().fg(ACCENT)),
+        Span::styled(
+            "░".repeat(line.width - line.filled),
+            Style::new().fg(Color::DarkGray),
+        ),
+        Span::styled(line.suffix.as_str(), Style::new().fg(MUTED)),
     ]);
 
     let [line_now, line_progress] =
@@ -373,7 +452,7 @@ fn render_player(frame: &mut Frame, area: Rect, app: &App, mode: LayoutMode) {
 
     frame.render_widget(now, line_now);
     frame.render_widget(progress, line_progress);
-    let _ = mode;
+    state
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App, mode: LayoutMode) {
@@ -450,7 +529,7 @@ fn truncate_to_width(value: &str, max_width: usize) -> String {
     result
 }
 
-fn render_help(frame: &mut Frame) {
+fn render_help(frame: &mut Frame) -> Rect {
     let area = frame.area();
     let width = area.width.min(78);
     let height = area.height.min(27);
@@ -533,6 +612,7 @@ fn render_help(frame: &mut Frame) {
             .style(Style::new().fg(ACCENT)),
         footer,
     );
+    popup
 }
 
 fn help_heading(title: &'static str) -> Line<'static> {
@@ -549,7 +629,7 @@ fn help_row(key: &'static str, description: &'static str) -> Line<'static> {
     ])
 }
 
-fn render_settings(frame: &mut Frame, settings: &mut Settings) {
+fn render_settings(frame: &mut Frame, settings: &mut Settings) -> Rect {
     let area = frame.area();
     let width = area.width.min(70);
     let height = area.height.min(17);
@@ -639,9 +719,10 @@ fn render_settings(frame: &mut Frame, settings: &mut Settings) {
         .style(Style::new().fg(ACCENT)),
         footer,
     );
+    popup
 }
 
-fn render_wave_settings(frame: &mut Frame, settings: &mut WaveSettingsDialog) {
+fn render_wave_settings(frame: &mut Frame, settings: &mut WaveSettingsDialog) -> Rect {
     let area = frame.area();
     let width = area.width.min(76);
     let height = area.height.min(20);
@@ -701,6 +782,7 @@ fn render_wave_settings(frame: &mut Frame, settings: &mut WaveSettingsDialog) {
         Paragraph::new("↑/↓ select · Enter apply · Esc cancel").style(Style::new().fg(ACCENT)),
         footer,
     );
+    popup
 }
 
 fn format_duration(duration: Duration) -> String {
@@ -715,7 +797,6 @@ mod tests {
     use crate::api::models::Track;
     use crate::audio::Audio;
     use crate::config::Preferences;
-    use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -758,6 +839,12 @@ mod tests {
         }
     }
 
+    fn draw_once(app: &mut App, width: u16, height: u16) -> Terminal<TestBackend> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        Renderer::default().draw(&mut terminal, app, false).unwrap();
+        terminal
+    }
+
     fn rendered(terminal: &Terminal<TestBackend>) -> String {
         terminal
             .backend()
@@ -784,8 +871,7 @@ mod tests {
         app.view = Tab::Search;
         app.search_editing = true;
         app.search_input = "50 cent".into();
-        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
-        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let terminal = draw_once(&mut app, 120, 30);
         let output = rendered(&terminal);
         assert!(output.contains("Search"));
         assert!(output.contains("Search: 50 cent"));
@@ -794,8 +880,7 @@ mod tests {
     #[test]
     fn sidebar_lists_the_search_entry() {
         let mut app = test_app();
-        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
-        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let terminal = draw_once(&mut app, 120, 30);
         assert!(rendered(&terminal).contains("Search"));
     }
 
@@ -838,8 +923,7 @@ mod tests {
             (40, 10, false),
         ] {
             let mut app = test_app();
-            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            let terminal = draw_once(&mut app, width, height);
             let output = rendered(&terminal);
             assert!(output.contains("My Wave"));
             assert_eq!(output.contains("LIBRARY"), sidebar_expected);
@@ -852,8 +936,7 @@ mod tests {
         app.wave.tracks.push(second_track());
         app.wave.cursor = 0;
         app.wave.playing = Some(1);
-        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
-        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let terminal = draw_once(&mut app, 120, 30);
 
         let buffer = terminal.backend().buffer();
         let width = buffer.area().width as usize;
@@ -875,8 +958,7 @@ mod tests {
         app.layout_mode = LayoutMode::Compact;
         app.sidebar.overlay_open = true;
         app.focus = Focus::Sidebar;
-        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
-        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let terminal = draw_once(&mut app, 90, 24);
         let output = rendered(&terminal);
         assert!(output.contains("LIBRARY"));
         assert!(output.contains("Liked tracks"));
@@ -888,8 +970,7 @@ mod tests {
         for (width, height) in [(100, 30), (60, 18), (40, 10), (1, 1)] {
             let mut app = test_app();
             app.help_open = true;
-            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            let terminal = draw_once(&mut app, width, height);
             if width >= 40 && height >= 10 {
                 let output = rendered(&terminal);
                 assert!(output.contains("Help"));
@@ -910,7 +991,9 @@ mod tests {
             });
             settings.selected = 4;
             terminal
-                .draw(|frame| render_settings(frame, &mut settings))
+                .draw(|frame| {
+                    render_settings(frame, &mut settings);
+                })
                 .unwrap();
             if width >= 40 {
                 let rendered = terminal
@@ -926,7 +1009,9 @@ mod tests {
             }
             settings.error = Some("Cannot write config".into());
             terminal
-                .draw(|frame| render_settings(frame, &mut settings))
+                .draw(|frame| {
+                    render_settings(frame, &mut settings);
+                })
                 .unwrap();
             if width == 80 {
                 let rendered = terminal
@@ -951,7 +1036,9 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let mut settings = WaveSettingsDialog::new(values.clone(), choices.clone());
             terminal
-                .draw(|frame| render_wave_settings(frame, &mut settings))
+                .draw(|frame| {
+                    render_wave_settings(frame, &mut settings);
+                })
                 .unwrap();
         }
     }

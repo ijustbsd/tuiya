@@ -164,7 +164,7 @@ impl Session {
         autoreleasepool(|_| {
             self.publish(&Snapshot::from_app(app));
             // Run the main dispatch queue and MediaPlayer's event sources for
-            // at most 1ms per frame; playback and keyboard input stay in Tokio.
+            // at most 1ms per tick. Playback and keyboard input stay in Tokio.
             CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.001, false);
         });
     }

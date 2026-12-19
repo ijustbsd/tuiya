@@ -22,8 +22,7 @@ use crate::stream::TrackSource;
 use crate::ui;
 use crate::wave_settings::{Action as WaveSettingsAction, WaveSettingsDialog};
 
-/// Audio polling interval. Discrete UI changes redraw immediately; while a
-/// track is playing this also refreshes the progress bar.
+/// Poll audio and media controls even when the screen is unchanged.
 const AUDIO_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// How many tracks before the end of the queue we ask the wave for more.
 const WAVE_REFILL_MARGIN: usize = 2;
@@ -310,16 +309,15 @@ impl App {
         });
     }
 
-    fn expire_notice(&mut self) -> bool {
-        let expired = self
+    fn expire_notice(&mut self) {
+        if self
             .notice
             .as_ref()
             .and_then(|notice| notice.expires_at)
-            .is_some_and(|expires_at| Instant::now() >= expires_at);
-        if expired {
+            .is_some_and(|expires_at| Instant::now() >= expires_at)
+        {
             self.notice = None;
         }
-        expired
     }
 
     pub async fn run(mut self, mut terminal: DefaultTerminal) -> Result<()> {
@@ -340,37 +338,33 @@ impl App {
 
         let mut ticker = tokio::time::interval(AUDIO_POLL_INTERVAL);
         let mut events = EventStream::new();
+        let mut renderer = ui::Renderer::default();
 
         while !self.should_quit {
-            tokio::select! {
+            let force_redraw = tokio::select! {
                 _ = ticker.tick() => {
-                    let notice_expired = self.expire_notice();
+                    self.expire_notice();
                     self.poll_audio();
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     if let Some(media) = &media {
                         media.update(&self);
                     }
-                    if self.playing.is_some() || notice_expired {
-                        terminal.draw(|frame| ui::render(frame, &mut self))?;
-                    }
+                    false
                 }
                 Some(Ok(event)) = events.next() => {
                     match event {
-                        TermEvent::Key(key) => {
-                            self.on_key(key);
-                            terminal.draw(|frame| ui::render(frame, &mut self))?;
-                        }
-                        TermEvent::Resize(_, _) => {
-                            terminal.draw(|frame| ui::render(frame, &mut self))?;
-                        }
-                        _ => {}
+                        TermEvent::Key(key) => self.on_key(key),
+                        TermEvent::Resize(_, _) => {}
+                        _ => continue,
                     }
+                    true
                 }
                 Some(message) = self.rx.recv() => {
                     self.on_message(message);
-                    terminal.draw(|frame| ui::render(frame, &mut self))?;
+                    true
                 },
-            }
+            };
+            renderer.draw(&mut terminal, &mut self, force_redraw)?;
         }
 
         self.finish_playing(ChangeReason::OtherTrack);
@@ -665,6 +659,7 @@ impl App {
                     // starts; drop the finished track so poll_audio does not
                     // re-report it on every tick while the refill is in flight.
                     self.playing = None;
+                    self.wave.playing = None;
                     self.loading_track = false;
                     self.audio.stop();
                     self.wave_autoplay_pending = true;
@@ -796,7 +791,7 @@ impl App {
         }
     }
 
-    /// Once per frame, check whether the track ended on its own.
+    /// Once per tick, check whether the track ended on its own.
     fn poll_audio(&mut self) {
         let state = self.audio.state();
         self.volume = state.volume;
@@ -1440,6 +1435,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     mod wave_http;
 
     fn test_app() -> App {
@@ -1458,6 +1455,217 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    struct Screen {
+        terminal: Terminal<TestBackend>,
+        renderer: ui::Renderer,
+    }
+
+    impl Screen {
+        fn new() -> Self {
+            Self {
+                terminal: Terminal::new(TestBackend::new(120, 30)).unwrap(),
+                renderer: ui::Renderer::default(),
+            }
+        }
+
+        fn draw(&mut self, app: &mut App, force: bool) -> bool {
+            let before = self.terminal.get_frame().count();
+            self.renderer.draw(&mut self.terminal, app, force).unwrap();
+            self.terminal.get_frame().count() != before
+        }
+
+        fn tick(&mut self, app: &mut App) -> bool {
+            app.expire_notice();
+            app.poll_audio();
+            self.draw(app, false)
+        }
+
+        fn row(&self, y: usize) -> String {
+            let buffer = self.terminal.backend().buffer();
+            let width = buffer.area().width as usize;
+            buffer.content()[y * width..][..width]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        }
+    }
+
+    fn playing_app() -> App {
+        let mut app = test_app();
+        app.notice = None;
+        app.playing = Some(Playing {
+            tab: Tab::Wave,
+            index: 0,
+            track: wave_track(1),
+            epoch: 0,
+            started_at: Some(wave::timestamp()),
+        });
+        app
+    }
+
+    #[test]
+    fn idle_ticks_only_draw_on_track_or_loading_changes() {
+        let mut screen = Screen::new();
+        let mut app = playing_app();
+        let playing = app.playing.take();
+        assert!(screen.tick(&mut app));
+        assert!(!screen.tick(&mut app));
+
+        app.playing = playing;
+        app.loading_track = true;
+        assert!(screen.tick(&mut app));
+        assert!(!screen.tick(&mut app));
+        app.loading_track = false;
+        assert!(screen.tick(&mut app));
+        app.playing.as_mut().unwrap().epoch += 1;
+        assert!(screen.tick(&mut app));
+        app.playing = None;
+        assert!(screen.tick(&mut app));
+        assert!(!screen.tick(&mut app));
+    }
+
+    #[test]
+    fn ticks_pick_up_delayed_pause_seek_and_notices_after_forced_draws() {
+        let mut screen = Screen::new();
+        let mut app = playing_app();
+        assert!(screen.tick(&mut app));
+        app.on_key(key(KeyCode::Char(' ')));
+        assert!(screen.draw(&mut app, true));
+        app.audio.update_for_test(|a| a.paused = true);
+        assert!(screen.tick(&mut app));
+        assert!(!screen.tick(&mut app));
+
+        app.on_key(key(KeyCode::Right));
+        assert!(screen.draw(&mut app, true));
+        app.audio
+            .update_for_test(|a| a.position = Duration::from_secs(5));
+        assert!(screen.tick(&mut app));
+        assert!(!screen.tick(&mut app));
+
+        app.on_message(Message::Notice("Seek refused".into()));
+        assert!(screen.draw(&mut app, true));
+        assert!(!screen.tick(&mut app));
+        app.audio
+            .update_for_test(|a| a.notice = Some("Seek refused".into()));
+        assert!(screen.tick(&mut app)); // Same text, different kind.
+        app.set_notice(NoticeKind::Info, "Try again");
+        assert!(screen.tick(&mut app));
+        app.notice.as_mut().unwrap().expires_at = None;
+        assert!(!screen.tick(&mut app));
+        app.notice.as_mut().unwrap().expires_at = Some(Instant::now());
+        assert!(screen.tick(&mut app));
+        assert!(!screen.tick(&mut app));
+    }
+
+    #[test]
+    fn progress_redraws_on_cell_and_second_boundaries_at_the_last_rendered_width() {
+        let mut screen = Screen::new();
+        let mut app = playing_app();
+        // A 60-second track has 69 bar cells with the sidebar, 96 without it.
+        for (ms, redraw) in [
+            (0, true),
+            (430, false),
+            (440, true),
+            (999, false),
+            (1000, true),
+        ] {
+            app.audio.update_for_test(|a| {
+                a.position = Duration::from_millis(ms);
+                a.played = a.position;
+                a.seek_serial += 1;
+            });
+            assert_eq!(screen.tick(&mut app), redraw, "{ms}ms");
+        }
+        app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert!(screen.draw(&mut app, true));
+        assert!(!screen.tick(&mut app));
+        app.audio
+            .update_for_test(|a| a.position = Duration::from_millis(1400));
+        assert!(!screen.tick(&mut app));
+        screen.terminal.backend_mut().resize(60, 18);
+        assert!(screen.draw(&mut app, true));
+        assert!(!screen.tick(&mut app));
+        app.audio
+            .update_for_test(|a| a.position = Duration::from_millis(1600));
+        assert!(!screen.tick(&mut app));
+    }
+
+    #[test]
+    fn progress_clamps_position_and_handles_a_bar_narrower_than_the_suffix() {
+        let mut screen = Screen::new();
+        let mut app = playing_app();
+        app.audio
+            .update_for_test(|a| a.position = Duration::from_secs(60));
+        assert!(screen.tick(&mut app));
+        app.audio
+            .update_for_test(|a| a.position = Duration::from_secs(61));
+        assert!(!screen.tick(&mut app));
+
+        screen.terminal.backend_mut().resize(1, 10);
+        assert!(screen.draw(&mut app, true));
+        app.playing.as_mut().unwrap().track.duration = Duration::ZERO;
+        assert!(screen.tick(&mut app));
+        app.audio.update_for_test(|a| a.position = Duration::ZERO);
+        assert!(!screen.tick(&mut app));
+    }
+
+    #[test]
+    fn full_screen_dialogs_hide_ticks_until_closed() {
+        let mut screen = Screen::new();
+        screen.terminal.backend_mut().resize(60, 17);
+        let mut app = playing_app();
+        app.wave_settings = Some(WaveSettings::default());
+        app.wave_choices = Some(WaveChoices {
+            options: vec![WaveSettings::default()],
+        });
+
+        for (shortcut, second) in [('?', 1), ('o', 2), ('w', 3)] {
+            app.on_key(key(KeyCode::Char(shortcut)));
+            assert!(screen.draw(&mut app, true));
+            app.audio
+                .update_for_test(|a| a.position = Duration::from_secs(second));
+            assert!(!screen.tick(&mut app));
+            app.on_message(Message::Notice("Temporary".into()));
+            assert!(screen.draw(&mut app, true));
+            app.notice.as_mut().unwrap().expires_at = Some(Instant::now());
+            assert!(!screen.tick(&mut app));
+            assert!(app.notice.is_none());
+
+            app.on_key(key(KeyCode::Esc));
+            assert!(screen.draw(&mut app, true));
+            assert!(screen.row(15).contains(&format!("00:0{second} / 01:00")));
+            assert!(!screen.row(16).contains("Temporary"));
+            assert!(!screen.tick(&mut app));
+        }
+    }
+
+    #[test]
+    fn partial_dialogs_keep_exposed_footer_and_progress_current() {
+        let mut screen = Screen::new();
+        let mut app = playing_app();
+        screen.terminal.backend_mut().resize(60, 18);
+        app.on_key(key(KeyCode::Char('o')));
+        assert!(screen.draw(&mut app, true));
+        app.audio
+            .update_for_test(|a| a.notice = Some("Seek refused".into()));
+        assert!(screen.tick(&mut app));
+        assert!(screen.row(17).contains("Seek refused"));
+
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Char('?')));
+        assert!(screen.draw(&mut app, true));
+        app.audio
+            .update_for_test(|a| a.position = Duration::from_secs(1));
+        assert!(!screen.tick(&mut app));
+        screen.terminal.backend_mut().resize(60, 30);
+        assert!(screen.draw(&mut app, true));
+        assert!(screen.row(28).contains("00:01 / 01:00"));
+        app.audio
+            .update_for_test(|a| a.position = Duration::from_secs(2));
+        assert!(screen.tick(&mut app));
+        assert!(screen.row(28).contains("00:02 / 01:00"));
     }
 
     #[test]
@@ -1688,13 +1896,25 @@ mod tests {
             started_at: Some(wave::timestamp()),
         });
 
-        app.next_track(false);
+        let mut screen = Screen::new();
+        assert!(screen.tick(&mut app));
+        assert!(screen.row(2).contains('▶'));
+        app.audio.update_for_test(|a| {
+            a.epoch = 1;
+            a.ended = true;
+            a.loaded = false;
+        });
+        assert!(screen.tick(&mut app));
         assert!(app.playing.is_none());
+        assert!(app.wave.playing.is_none());
+        assert!(!screen.row(2).contains('▶'));
+        assert!(screen.row(26).contains("Nothing playing"));
         assert!(app.wave_autoplay_pending);
         assert!(!app.wave_feedbacks.is_empty());
 
         // The audio keeps reporting `ended`; it must not be handled again.
-        app.next_track(false);
+        assert!(!screen.tick(&mut app));
+        assert_eq!(app.play_reports.len(), 1);
         app.wave_feedbacks
             .send(async |sessions| {
                 let payload = serde_json::to_value(sessions)?;

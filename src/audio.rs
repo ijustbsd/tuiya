@@ -94,6 +94,11 @@ impl Audio {
         }
     }
 
+    #[cfg(test)]
+    pub fn update_for_test(&self, update: impl FnOnce(&mut AudioState)) {
+        update(&mut self.state.lock().unwrap());
+    }
+
     pub fn new(volume: f32) -> Result<Self> {
         let state = Arc::new(Mutex::new(AudioState {
             volume,
@@ -130,9 +135,7 @@ impl Audio {
 
     /// Takes the pending notice, if there is one.
     ///
-    /// Reading clears it: these are one-off complaints, and the UI redraws
-    /// ten times a second, so a notice left in place would pin itself to the
-    /// status line and overwrite everything else said afterwards.
+    /// Clear it so later polls don't keep overwriting the status line.
     pub fn take_notice(&self) -> Option<String> {
         self.state
             .lock()
